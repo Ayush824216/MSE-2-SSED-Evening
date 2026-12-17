@@ -35,7 +35,7 @@ task_code=$(curl -sS -o /tmp/task.json -w '%{http_code}' \
 TASK_ID=$(jq -r '.task.id' /tmp/task.json)
 echo "Created task $TASK_ID. Recreating PostgreSQL container while retaining named volume..."
 
-docker compose up -d --force-recreate postgres
+docker compose up -d --wait --force-recreate postgres
 
 for attempt in $(seq 1 40); do
   if docker compose exec -T postgres pg_isready -U taskflow_user -d taskflow >/dev/null 2>&1; then

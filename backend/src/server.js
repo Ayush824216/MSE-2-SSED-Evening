@@ -12,7 +12,11 @@ const server = app.listen(config.port, '0.0.0.0', () => {
 
 async function shutdown() {
   server.close();
-  if (redis.isOpen) await redis.quit();
+  try {
+    if (redis.isReady) await redis.quit();
+  } catch (error) {
+    console.warn("Redis closed during shutdown", error.code);
+  }
   process.exit(0);
 }
 process.on('SIGTERM', shutdown);
