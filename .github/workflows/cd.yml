@@ -1,125 +1,84 @@
-name: Docker Practical - Publish and Verify
-
+name: TaskFlow build and deployment
 on:
   push:
-    branches: [main]
+    branches: [main, codex/set2-docker-lab]
   workflow_dispatch:
-
 permissions:
   contents: read
-
 concurrency:
-  group: docker-practical-cd-${{ github.ref }}
+  group: taskflow-${{ github.ref }}
   cancel-in-progress: false
-
 jobs:
-  publish:
-    name: Publish student's images to Docker Hub
+  test:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
+    env:
+      COMPOSE_PROJECT_NAME: set2test
     steps:
-      - name: Checkout student's repository
-        uses: actions/checkout@v4
-
-      - name: Validate required Docker Hub secrets
-        env:
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Prepare isolated test credentials
         run: |
-          test -n "$DOCKERHUB_USERNAME" || (echo "Missing DOCKERHUB_USERNAME secret" && exit 1)
-          test -n "$DOCKERHUB_TOKEN" || (echo "Missing DOCKERHUB_TOKEN secret" && exit 1)
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Login to Docker Hub
-        uses: docker/login-action@v3
+          echo "POSTGRES_PASSWORD=$(openssl rand -hex 20)" >> "$GITHUB_ENV"
+          echo "JWT_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+          echo "POSTGRES_USER=taskflow_user" >> "$GITHUB_ENV"
+          echo "POSTGRES_DB=taskflow" >> "$GITHUB_ENV"
+      - name: Build frontend and backend
+        run: docker compose build
+      - name: Start services
+        run: docker compose up -d --wait --wait-timeout 150
+      - name: Test network, persistence and recovery
+        run: bash scripts/verify-set2.sh
+      - name: Test deployment without source or registry writes
+        run: |
+          for tier in frontend backend; do docker tag "824216/$tier:v1" "824216/$tier:latest"; done
+          docker compose down
+          mkdir -p "$RUNNER_TEMP/deploy"
+          cp init.sql docker-compose.deploy.yml "$RUNNER_TEMP/deploy/"
+          cd "$RUNNER_TEMP/deploy"
+          docker compose -f docker-compose.deploy.yml up -d --pull never --wait
+          curl -fsS http://localhost:8080/health
+      - if: always()
+        run: docker compose down -v
+  publish:
+    if: github.ref == 'refs/heads/main' && github.repository == 'Ayush824216/MSE-2-SSED-Evening'
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+      POSTGRES_DB: taskflow
+      POSTGRES_USER: taskflow_user
+      COMPOSE_FILE: docker-compose.deploy.yml
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build and tag both versions
+        run: |
+          test -n "$POSTGRES_PASSWORD"
+          echo "JWT_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+          for tier in frontend backend; do
+            docker build -t "$DOCKERHUB_USERNAME/$tier:v1" -t "$DOCKERHUB_USERNAME/$tier:latest" "./$tier"
+          done
+      - uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Build and push backend
-        uses: docker/build-push-action@v6
-        with:
-          context: ./backend
-          push: true
-          tags: |
-            ${{ secrets.DOCKERHUB_USERNAME }}/taskflow-backend:latest
-            ${{ secrets.DOCKERHUB_USERNAME }}/taskflow-backend:${{ github.sha }}
-
-      - name: Build and push frontend
-        uses: docker/build-push-action@v6
-        with:
-          context: ./frontend
-          push: true
-          tags: |
-            ${{ secrets.DOCKERHUB_USERNAME }}/taskflow-frontend:latest
-            ${{ secrets.DOCKERHUB_USERNAME }}/taskflow-frontend:${{ github.sha }}
-
-      - name: Create deployment environment file
+      - name: Publish and inspect four remote tags
         run: |
-          cat > .env <<'EOF'
-          POSTGRES_DB=taskflow
-          POSTGRES_USER=taskflow_user
-          POSTGRES_PASSWORD=deployment_change_me
-          DATABASE_URL=postgresql://taskflow_user:deployment_change_me@postgres:5432/taskflow
-          REDIS_URL=redis://redis:6379
-          JWT_SECRET=replace_with_a_long_random_secret
-          PORT=3000
-          DOCKERHUB_USERNAME=${{ secrets.DOCKERHUB_USERNAME }}
-          EOF
-
-      - name: Validate image-based deployment Compose
-        run: |
-          grep -q 'image:' docker-compose.deploy.yml
-          if grep -Eq '^[[:space:]]+build:' docker-compose.deploy.yml; then
-            echo "Deployment Compose must use published images, not build:"
-            exit 1
-          fi
-          docker compose -f docker-compose.deploy.yml config --quiet
-
-      - name: Pull published images
-        run: docker compose -f docker-compose.deploy.yml pull
-
-      - name: Deploy using Docker Hub images
-        run: docker compose -f docker-compose.deploy.yml up -d
-
-      - name: Verify deployment
-        run: |
-          for attempt in $(seq 1 40); do
-            if curl --fail --silent http://localhost:3000/health; then
-              echo
-              echo "Deployment backend is healthy"
-              break
-            fi
-            if [ "$attempt" -eq 40 ]; then
-              docker compose -f docker-compose.deploy.yml ps
-              docker compose -f docker-compose.deploy.yml logs --no-color
-              exit 1
-            fi
-            sleep 3
+          for tier in frontend backend; do
+            for tag in v1 latest; do
+              ref="$DOCKERHUB_USERNAME/$tier:$tag"
+              docker push "$ref"
+              docker buildx imagetools inspect "$ref"
+            done
           done
-          curl --fail --silent http://localhost:8080/ > /dev/null
-
-      - name: Run API tests against Docker Hub deployment
-        working-directory: tests
-        env:
-          BASE_URL: http://localhost:3000
-          NODE_OPTIONS: --experimental-vm-modules
+      - name: Pull and deploy from Docker Hub
         run: |
-          npm install
-          npm test
-
-      - name: Record published image references
-        run: |
-          {
-            echo "## Docker Hub publication"
-            echo ""
-            echo "- Backend: \`${{ secrets.DOCKERHUB_USERNAME }}/taskflow-backend:latest\`"
-            echo "- Frontend: \`${{ secrets.DOCKERHUB_USERNAME }}/taskflow-frontend:latest\`"
-            echo "- Commit: \`${GITHUB_SHA}\`"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Cleanup deployment
-        if: always()
-        run: docker compose -f docker-compose.deploy.yml down -v --remove-orphans || true
+          docker compose -f docker-compose.deploy.yml pull
+          docker compose -f docker-compose.deploy.yml up -d --wait --wait-timeout 150
+      - name: Verify published stack
+        run: bash scripts/verify-set2.sh
+      - if: always()
+        run: docker compose down -v
